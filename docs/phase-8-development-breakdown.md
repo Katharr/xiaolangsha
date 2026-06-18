@@ -3,7 +3,7 @@
 ## 文档状态
 
 - 阶段：阶段8 开发阶段拆分
-- 状态：已收束，可作为阶段9“开发与双 Agent 审查”的输入
+- 状态：已收束，可作为阶段9“主控分派与多子代理协作开发审查”的输入
 - 当前目标：将第一轮可运行 MVP 骨架拆成微小、可验证、可审查的开发切片
 - 编码状态：本阶段不输出业务代码、不输出测试代码、不创建应用源码目录
 
@@ -66,6 +66,20 @@
 | 建议测试类型 | `unit`、`integration`、`e2e`、`manual` |
 | Developer 交付证据 | 测试命令、输出摘要、未覆盖项、已知限制、是否需要 HITL |
 | Reviewer 审查重点 | 模块边界、验收编号、负路径、ISO 红线、可复现证据 |
+
+复杂切片可由主控拆成微任务包。微任务包不得改变 `S8-SLICE-*` 顺序或扩大 MVP 范围，必须额外声明：
+
+| 微任务字段 | 要求 |
+| --- | --- |
+| `micro_id` | 使用 `<P9-Sxx>-Mxx` 标识 |
+| `parent_slice` | 对应 `S8-SLICE-* / P9-S*` |
+| `role` | Spec/Test、Developer、Evidence、Pre-Reviewer、Reviewer 或 Documentation |
+| `owned_modules` | 本微任务拥有的模块或文件范围 |
+| `state_transitions_in_scope` | 本微任务允许推进的状态变化 |
+| `events_allowed_to_create` | 本微任务允许新增的 `TruthEvent` 类型；不新增则写“无” |
+| `visibility_boundary` | 本微任务必须保持的可见信息边界 |
+| `test_first_requirements` | Developer 任务的测试先行要求 |
+| `stop_conditions` | 触发停止、回报主控或重派的条件 |
 
 ## 第一轮开发切片
 
@@ -371,16 +385,72 @@
 - 驳回：按 `Agent.md` 驳回单格式输出
 ```
 
+## 多子代理任务包模板
+
+```markdown
+# 子代理任务包：<micro_id>
+
+## 基本信息
+- parent_slice: <S8-SLICE-xx / P9-Sxx>
+- role: <Spec/Test | Developer | Evidence | Pre-Reviewer | Reviewer | Documentation>
+- objective: <一句话可验收目标>
+
+## 上下文
+- 默认已读：`ProjectStatus.md`、`Agent.md`、`Skill.md`
+- 追加输入文档：<仅列当前任务必需文档>
+- 禁止读取：`docs/archive/`，除非项目负责人明确要求
+
+## 范围
+- allowed_read: <文件或文档>
+- allowed_write: <允许修改范围；只读任务写 none>
+- owned_modules: <模块或目录>
+- forbidden_actions: <禁止动作>
+
+## 验收与边界
+- linked_acceptance_ids: <阶段6编号>
+- state_transitions_in_scope: <允许状态变化>
+- events_allowed_to_create: <允许新增事件类型>
+- visibility_boundary: <可见信息边界>
+- positive_path: <正路径>
+- negative_paths: <负路径>
+- test_first_requirements: <测试先行要求>
+
+## 证据
+- verification_commands: <命令或可重复检查方式>
+- expected_output: <预期摘要>
+- evidence_required: <必须回报的证据>
+- stop_conditions: <停止并回报主控的条件>
+- escalation_conditions: <需要主控或用户决策的条件>
+```
+
 ## 阶段9切片流转
 
-1. Developer Agent 按任务单读取默认文档与追加文档，声明切片编号和验收编号后实现。
-2. Developer Agent 提交变更与交付说明，附验证命令或可重复证据、未覆盖项、已知限制和 HITL 判断。
-3. Reviewer Agent 独立审查，不直接替 Developer 修改代码，输出通过单或驳回单。
-4. 若驳回，Developer Agent 按驳回单修正并重新提交，Reviewer Agent 复审同一切片证据。
-5. 普通切片通过后进入下一切片，暂不触发项目负责人 HITL。
-6. `S8-SLICE-12` 通过 Reviewer Agent 审查后，进入阶段10并触发 `HITL-001`。
+1. 主控 Agent 读取 `ProjectStatus.md`、`Agent.md`、`Skill.md` 和当前切片文档，确认切片顺序、验收编号、允许范围和禁止范围。
+2. 必要时先分派 Spec/Test Agent 校准正路径、负路径、状态出口、事件范围和可见信息边界。
+3. Developer Agent 按主控批准的任务包或微任务包实现，声明切片编号和验收编号，并提交验证证据、未覆盖项、已知限制和 HITL 判断。
+4. 涉及 `ISO-*`、`AI-*`、`STORE-*`、多模块边界、超过约 500 行改动或曾被驳回的切片，必须先经过 Test/Evidence Agent 或主控证据预检，再提交 Reviewer。
+5. Reviewer Agent 独立审查，不直接替 Developer 修改代码，输出通过单或驳回单。
+6. 若驳回，Developer Agent 按驳回单修正；Reviewer 复审只检查驳回项、相关改动、相关验证和可能受影响的红线验收。
+7. Documentation Agent 可在切片通过后提出 `ProjectStatus.md` 更新建议，但最终写入由主控执行。
+8. 主控合并通过单、验证证据和状态更新后，普通切片进入下一切片，暂不触发项目负责人 HITL。
+9. `S8-SLICE-12` 通过 Reviewer Agent 审查后，进入阶段10并触发 `HITL-001`。
 
 阻断规则：缺少验收编号、缺少证据、破坏信息隔离、违反模块边界，必须驳回。若发现上游文档矛盾，先提交回溯清单。
+
+## 剩余切片执行策略
+
+阶段8的 12 个切片顺序保持不变，阶段9仍串行合并。只允许只读研究、任务包准备和验收拆解并行；实现合并必须按推荐顺序进行。
+
+| 切片 | 执行策略 |
+| --- | --- |
+| `P9-S05` | 可由一个 Developer 完成，但先做薄 Spec/Test，锁定 `day_announcement -> day_speech -> vote` 状态出口、发言轮次、文本边界、重复提交和死亡身份不泄露。 |
+| `P9-S06` | 拆成投票提交与合法性、首轮结算和平票、二次投票、放逐遗言与胜负出口等微任务；至少分两次 Reviewer 审查。 |
+| `P9-S07` | 拆成 repository 与事件追加、快照保存/加载校验、快照损坏事件重放与恢复失败清空入口。 |
+| `P9-S08` | 必须拆成 Store 真人动作提交、规则结果保存、AI 自动回合调度、安全降级、存储失败与重复提交错误通道。 |
+| `P9-S09` | 先由 Spec/Test 锁定 AI 请求/响应 schema、`ReviewContext` review 阶段限制、一次重试与降级，再分 client/proxy/红线测试微任务。 |
+| `P9-S10` | 拆成状态栏与消息流只读渲染、结构化操作区、自由文本输入、错误提示、关键状态 e2e。 |
+| `P9-S11` | 拆成死亡真人权限、旁观 UI/Store、快进与失败恢复、review 真相展示、复盘追问和新局清理。 |
+| `P9-S12` | 只做验证与交付包，不新增业务功能；拆成 E2E 路径、信息隔离红线、恢复/新局/快进负路径和 `HITL-001` 操作说明。 |
 
 ## 阶段10输入项
 
@@ -403,6 +473,6 @@
 | Developer Agent 与 Reviewer Agent 交接模板已定义 | 通过 |
 | 第一轮 MVP 骨架与 `HITL-001` 已连接 | 通过 |
 | 未进入业务编码 | 通过 |
-| 是否可进入阶段9开发与双 Agent 审查 | 通过 |
+| 是否可进入阶段9主控分派与多子代理协作开发审查 | 通过 |
 
-阶段8收束结论：开发阶段拆分已完成，可以进入阶段9“开发与双 Agent 审查”。
+阶段8收束结论：开发阶段拆分已完成，可以进入阶段9“主控分派与多子代理协作开发审查”。
