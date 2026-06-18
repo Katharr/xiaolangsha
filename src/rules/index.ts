@@ -67,6 +67,10 @@ export function applyAction(
       return confirmRoleReveal(validAction, context, previousEvents);
     case "submit_night_action":
       return submitNightAction(validAction, context, previousEvents);
+    case "confirm_day_announcement":
+      return confirmDayAnnouncement(validAction, context, previousEvents);
+    case "submit_speech":
+      return submitSpeech(validAction, context, previousEvents);
     default:
       return rulesError("ACTION_NOT_ALLOWED", "Action is not allowed in this slice.");
   }
@@ -697,6 +701,239 @@ function resolveNight(params: {
   });
 }
 
+function confirmDayAnnouncement(
+  action: Extract<GameAction, { type: "confirm_day_announcement" }>,
+  context: RuleEngineContext,
+  previousEvents: TruthEvent[],
+): Result<RuleEngineSuccess> {
+  if (!context.session || !context.snapshot) {
+    return rulesError("INVALID_ACTION", "Day announcement requires an existing game.");
+  }
+
+  if (
+    context.snapshot.gamePhase !== "day_announcement" ||
+    context.session.humanPlayerId !== action.playerId
+  ) {
+    return rulesError("ACTION_NOT_ALLOWED", "Day announcement cannot be confirmed now.");
+  }
+
+  const human = context.snapshot.players.find((player) => player.isHuman);
+
+  if (!human?.alive) {
+    return rulesError("ACTION_NOT_ALLOWED", "Dead human player cannot confirm day announcement.");
+  }
+
+  const speakerOrder = context.snapshot.players
+    .filter((player) => player.alive)
+    .sort((left, right) => left.seat - right.seat)
+    .map((player) => player.playerId);
+  const currentSpeakerId = speakerOrder[0];
+  const nextSeq = context.snapshot.lastEventSeq + 1;
+  const events = [
+    buildEvent({
+      gameId: context.session.gameId,
+      seq: nextSeq,
+      type: "day_announced",
+      phase: "day_announcement",
+      source: "rule_engine",
+      payload: {
+        day: context.snapshot.round.day,
+        deathPlayerIds: context.snapshot.nightState?.deathPlayerIds ?? [],
+      },
+      idempotencyKey: action.idempotencyKey,
+      now: context.now,
+      round: context.snapshot.round,
+      visibility: { public: true, visibleTo: [], revealInReview: true },
+    }),
+    buildEvent({
+      gameId: context.session.gameId,
+      seq: nextSeq + 1,
+      type: "phase_changed",
+      phase: "day_announcement",
+      source: "rule_engine",
+      payload: {
+        fromPhase: "day_announcement",
+        toPhase: "day_speech",
+        reason: "day_announcement_confirmed",
+      },
+      idempotencyKey: action.idempotencyKey,
+      now: context.now,
+      round: context.snapshot.round,
+      visibility: { public: true, visibleTo: [], revealInReview: true },
+    }),
+  ];
+  const snapshot: GameSnapshot = {
+    ...context.snapshot,
+    lastEventSeq: nextSeq + 1,
+    gamePhase: "day_speech",
+    speechState: {
+      day: context.snapshot.round.day,
+      speechKind: "day_speech",
+      speakerOrder,
+      currentSpeakerId,
+      completedSpeakerIds: [],
+    },
+    pendingAction: currentSpeakerId
+      ? {
+          type: "speech",
+          actorId: currentSpeakerId,
+          legalTargets: [],
+          allowAbstain: false,
+        }
+      : null,
+  };
+  const session = updateSessionSeq(context.session, snapshot);
+
+  return ok({
+    session,
+    events,
+    snapshot,
+    visibleInformation: buildVisibleInformation(action.playerId, snapshot, [
+      ...previousEvents,
+      ...events,
+    ]),
+    nextPendingAction: snapshot.pendingAction,
+  });
+}
+
+function submitSpeech(
+  action: Extract<GameAction, { type: "submit_speech" }>,
+  context: RuleEngineContext,
+  previousEvents: TruthEvent[],
+): Result<RuleEngineSuccess> {
+  if (!context.session || !context.snapshot || !context.snapshot.speechState) {
+    return rulesError("INVALID_ACTION", "Speech requires an active speech state.");
+  }
+
+  if (context.snapshot.gamePhase !== "day_speech") {
+    return rulesError("ACTION_NOT_ALLOWED", "Speech is not allowed now.");
+  }
+
+  const speaker = context.snapshot.players.find(
+    (player) => player.playerId === action.speakerId,
+  );
+
+  if (
+    !speaker?.alive ||
+    context.snapshot.speechState.currentSpeakerId !== action.speakerId
+  ) {
+    return rulesError("ACTION_NOT_ALLOWED", "It is not this speaker's turn.");
+  }
+
+  if (!isValidSpeechText(action.text)) {
+    return rulesError("INVALID_ACTION", "Speech text must be 1 to 500 characters.");
+  }
+
+  const nextSeq = context.snapshot.lastEventSeq + 1;
+  const speechEvent = buildEvent({
+    gameId: context.session.gameId,
+    seq: nextSeq,
+    type: "speech_submitted",
+    phase: "day_speech",
+    source: speaker.controller,
+    actorId: action.speakerId,
+    payload: {
+      speakerId: action.speakerId,
+      day: context.snapshot.speechState.day,
+      text: action.text,
+    },
+    idempotencyKey: action.idempotencyKey,
+    now: context.now,
+    round: context.snapshot.round,
+    visibility: { public: true, visibleTo: [], revealInReview: true },
+  });
+  const completedSpeakerIds = [
+    ...context.snapshot.speechState.completedSpeakerIds,
+    action.speakerId,
+  ];
+  const nextSpeakerId = context.snapshot.speechState.speakerOrder.find(
+    (speakerId) => !completedSpeakerIds.includes(speakerId),
+  );
+  const events: TruthEvent[] = [speechEvent];
+  let snapshot: GameSnapshot;
+
+  if (nextSpeakerId) {
+    snapshot = {
+      ...context.snapshot,
+      lastEventSeq: nextSeq,
+      speechState: {
+        ...context.snapshot.speechState,
+        currentSpeakerId: nextSpeakerId,
+        completedSpeakerIds,
+      },
+      pendingAction: {
+        type: "speech",
+        actorId: nextSpeakerId,
+        legalTargets: [],
+        allowAbstain: false,
+      },
+    };
+  } else {
+    const phaseChanged = buildEvent({
+      gameId: context.session.gameId,
+      seq: nextSeq + 1,
+      type: "phase_changed",
+      phase: "day_speech",
+      source: "rule_engine",
+      payload: {
+        fromPhase: "day_speech",
+        toPhase: "vote",
+        reason: "all_speeches_completed",
+      },
+      idempotencyKey: action.idempotencyKey,
+      now: context.now,
+      round: context.snapshot.round,
+      visibility: { public: true, visibleTo: [], revealInReview: true },
+    });
+    const alivePlayerIds = context.snapshot.players
+      .filter((player) => player.alive)
+      .map((player) => player.playerId);
+    const legalVoteTargets = alivePlayerIds.filter(
+      (playerId) => playerId !== context.session?.humanPlayerId,
+    );
+
+    events.push(phaseChanged);
+    snapshot = {
+      ...context.snapshot,
+      lastEventSeq: nextSeq + 1,
+      gamePhase: "vote",
+      pendingAction: {
+        type: "vote",
+        actorId: context.session.humanPlayerId,
+        legalTargets: legalVoteTargets,
+        allowAbstain: true,
+      },
+      speechState: {
+        ...context.snapshot.speechState,
+        currentSpeakerId: undefined,
+        completedSpeakerIds,
+      },
+      voteState: {
+        day: context.snapshot.round.day,
+        voteRound: "first",
+        eligibleVoterIds: alivePlayerIds,
+        submittedVoterIds: [],
+        candidateIds: alivePlayerIds,
+        allowAbstain: true,
+        resolved: false,
+      },
+    };
+  }
+
+  const session = updateSessionSeq(context.session, snapshot);
+
+  return ok({
+    session,
+    events,
+    snapshot,
+    visibleInformation: buildVisibleInformation(action.speakerId, snapshot, [
+      ...previousEvents,
+      ...events,
+    ]),
+    nextPendingAction: snapshot.pendingAction,
+  });
+}
+
 function buildNoopResult(
   action: GameAction,
   context: RuleEngineContext,
@@ -1082,6 +1319,10 @@ function checkWin(
   }
 
   return null;
+}
+
+function isValidSpeechText(text: string): boolean {
+  return text.trim().length >= 1 && text.length <= 500;
 }
 
 function getViewerId(action: GameAction, session: GameSession): string {

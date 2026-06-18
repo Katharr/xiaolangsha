@@ -173,6 +173,22 @@ function getLegalActions(viewer: Player, snapshot: GameSnapshot): LegalAction[] 
     ];
   }
 
+  if (snapshot.gamePhase === "day_speech") {
+    if (snapshot.speechState?.currentSpeakerId !== viewer.playerId) {
+      return [];
+    }
+
+    return [
+      {
+        actionType: "speech",
+        actorId: viewer.playerId,
+        legalTargets: [],
+        allowAbstain: false,
+        required: true,
+      },
+    ];
+  }
+
   return [];
 }
 
