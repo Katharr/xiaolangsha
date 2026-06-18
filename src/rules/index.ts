@@ -71,6 +71,12 @@ export function applyAction(
       return confirmDayAnnouncement(validAction, context, previousEvents);
     case "submit_speech":
       return submitSpeech(validAction, context, previousEvents);
+    case "submit_vote":
+      return submitVote(validAction, context, previousEvents);
+    case "submit_tie_speech":
+      return submitTieSpeech(validAction, context, previousEvents);
+    case "submit_last_words":
+      return submitLastWords(validAction, context, previousEvents);
     default:
       return rulesError("ACTION_NOT_ALLOWED", "Action is not allowed in this slice.");
   }
@@ -897,6 +903,10 @@ function submitSpeech(
       ...context.snapshot,
       lastEventSeq: nextSeq + 1,
       gamePhase: "vote",
+      round: {
+        ...context.snapshot.round,
+        voteRound: "first",
+      },
       pendingAction: {
         type: "vote",
         actorId: context.session.humanPlayerId,
@@ -932,6 +942,875 @@ function submitSpeech(
     ]),
     nextPendingAction: snapshot.pendingAction,
   });
+}
+
+function submitVote(
+  action: Extract<GameAction, { type: "submit_vote" }>,
+  context: RuleEngineContext,
+  previousEvents: TruthEvent[],
+): Result<RuleEngineSuccess> {
+  if (!context.session || !context.snapshot || !context.snapshot.voteState) {
+    return rulesError("INVALID_ACTION", "Vote requires an active vote state.");
+  }
+
+  const expectedPhase = action.voteRound === "first" ? "vote" : "tie_vote";
+  const voter = context.snapshot.players.find(
+    (player) => player.playerId === action.voterId,
+  );
+
+  if (
+    context.snapshot.gamePhase !== expectedPhase ||
+    context.snapshot.voteState.voteRound !== action.voteRound ||
+    context.snapshot.voteState.resolved ||
+    !voter?.alive ||
+    !context.snapshot.voteState.eligibleVoterIds.includes(action.voterId) ||
+    context.snapshot.voteState.submittedVoterIds.includes(action.voterId)
+  ) {
+    return rulesError("ACTION_NOT_ALLOWED", "Vote is not allowed now.");
+  }
+
+  if (action.choiceType === "target") {
+    const target = context.snapshot.players.find(
+      (player) => player.playerId === action.targetId,
+    );
+
+    if (
+      !target?.alive ||
+      target.playerId === action.voterId ||
+      !context.snapshot.voteState.candidateIds.includes(target.playerId)
+    ) {
+      return rulesError("ACTION_NOT_ALLOWED", "Vote target is not legal.");
+    }
+  } else if (!context.snapshot.voteState.allowAbstain) {
+    return rulesError("ACTION_NOT_ALLOWED", "Abstain is not allowed now.");
+  }
+
+  const nextSeq = context.snapshot.lastEventSeq + 1;
+  const voteEvent = buildEvent({
+    gameId: context.session.gameId,
+    seq: nextSeq,
+    type: "vote_submitted",
+    phase: context.snapshot.gamePhase,
+    source: voter.controller,
+    actorId: action.voterId,
+    payload: {
+      voterId: action.voterId,
+      voteRound: action.voteRound,
+      choiceType: action.choiceType,
+      ...(action.targetId ? { targetId: action.targetId } : {}),
+    },
+    idempotencyKey: action.idempotencyKey,
+    now: context.now,
+    round: {
+      ...context.snapshot.round,
+      voteRound: action.voteRound,
+    },
+    visibility: { public: true, visibleTo: [], revealInReview: true },
+  });
+  const submittedVoterIds = [
+    ...context.snapshot.voteState.submittedVoterIds,
+    action.voterId,
+  ];
+  const submittedSnapshot: GameSnapshot = {
+    ...context.snapshot,
+    lastEventSeq: nextSeq,
+    voteState: {
+      ...context.snapshot.voteState,
+      submittedVoterIds,
+    },
+    pendingAction: buildNextVotePendingAction(
+      context.snapshot,
+      submittedVoterIds,
+    ),
+  };
+
+  if (!hasAllVotersSubmitted(submittedSnapshot)) {
+    const session = updateSessionSeq(context.session, submittedSnapshot);
+
+    return ok({
+      session,
+      events: [voteEvent],
+      snapshot: submittedSnapshot,
+      visibleInformation: buildVisibleInformation(action.voterId, submittedSnapshot, [
+        ...previousEvents,
+        voteEvent,
+      ]),
+      nextPendingAction: submittedSnapshot.pendingAction,
+    });
+  }
+
+  return resolveVote({
+    action,
+    context,
+    previousEvents,
+    voteEvent,
+    submittedSnapshot,
+  });
+}
+
+function submitTieSpeech(
+  action: Extract<GameAction, { type: "submit_tie_speech" }>,
+  context: RuleEngineContext,
+  previousEvents: TruthEvent[],
+): Result<RuleEngineSuccess> {
+  if (!context.session || !context.snapshot || !context.snapshot.speechState) {
+    return rulesError("INVALID_ACTION", "Tie speech requires an active speech state.");
+  }
+
+  const speaker = context.snapshot.players.find(
+    (player) => player.playerId === action.speakerId,
+  );
+
+  if (
+    context.snapshot.gamePhase !== "tie_speech" ||
+    context.snapshot.speechState.speechKind !== "tie_speech" ||
+    !speaker?.alive ||
+    context.snapshot.speechState.currentSpeakerId !== action.speakerId
+  ) {
+    return rulesError("ACTION_NOT_ALLOWED", "Tie speech is not allowed now.");
+  }
+
+  if (!isValidSpeechText(action.text)) {
+    return rulesError("INVALID_ACTION", "Tie speech text must be 1 to 500 characters.");
+  }
+
+  const nextSeq = context.snapshot.lastEventSeq + 1;
+  const speechEvent = buildEvent({
+    gameId: context.session.gameId,
+    seq: nextSeq,
+    type: "tie_speech_submitted",
+    phase: "tie_speech",
+    source: speaker.controller,
+    actorId: action.speakerId,
+    payload: {
+      speakerId: action.speakerId,
+      day: context.snapshot.speechState.day,
+      text: action.text,
+    },
+    idempotencyKey: action.idempotencyKey,
+    now: context.now,
+    round: context.snapshot.round,
+    visibility: { public: true, visibleTo: [], revealInReview: true },
+  });
+  const completedSpeakerIds = [
+    ...context.snapshot.speechState.completedSpeakerIds,
+    action.speakerId,
+  ];
+  const nextSpeakerId = context.snapshot.speechState.speakerOrder.find(
+    (speakerId) => !completedSpeakerIds.includes(speakerId),
+  );
+  let snapshot: GameSnapshot;
+  const events: TruthEvent[] = [speechEvent];
+
+  if (nextSpeakerId) {
+    snapshot = {
+      ...context.snapshot,
+      lastEventSeq: nextSeq,
+      speechState: {
+        ...context.snapshot.speechState,
+        currentSpeakerId: nextSpeakerId,
+        completedSpeakerIds,
+      },
+      pendingAction: {
+        type: "tie_speech",
+        actorId: nextSpeakerId,
+        legalTargets: [],
+        allowAbstain: false,
+      },
+    };
+  } else {
+    const phaseChanged = buildEvent({
+      gameId: context.session.gameId,
+      seq: nextSeq + 1,
+      type: "phase_changed",
+      phase: "tie_speech",
+      source: "rule_engine",
+      payload: {
+        fromPhase: "tie_speech",
+        toPhase: "tie_vote",
+        reason: "all_tie_speeches_completed",
+      },
+      idempotencyKey: action.idempotencyKey,
+      now: context.now,
+      round: context.snapshot.round,
+      visibility: { public: true, visibleTo: [], revealInReview: true },
+    });
+    const eligibleVoterIds = livingPlayerIds(context.snapshot);
+    const candidateIds = context.snapshot.speechState.speakerOrder;
+
+    events.push(phaseChanged);
+    snapshot = {
+      ...context.snapshot,
+      lastEventSeq: nextSeq + 1,
+      gamePhase: "tie_vote",
+      round: {
+        ...context.snapshot.round,
+        voteRound: "tie_break",
+      },
+      speechState: {
+        ...context.snapshot.speechState,
+        currentSpeakerId: undefined,
+        completedSpeakerIds,
+      },
+      voteState: {
+        day: context.snapshot.speechState.day,
+        voteRound: "tie_break",
+        eligibleVoterIds,
+        submittedVoterIds: [],
+        candidateIds,
+        allowAbstain: true,
+        resolved: false,
+      },
+      pendingAction: buildVotePendingActionForActor(eligibleVoterIds[0], candidateIds),
+    };
+  }
+
+  const session = updateSessionSeq(context.session, snapshot);
+
+  return ok({
+    session,
+    events,
+    snapshot,
+    visibleInformation: buildVisibleInformation(action.speakerId, snapshot, [
+      ...previousEvents,
+      ...events,
+    ]),
+    nextPendingAction: snapshot.pendingAction,
+  });
+}
+
+function submitLastWords(
+  action: Extract<GameAction, { type: "submit_last_words" }>,
+  context: RuleEngineContext,
+  previousEvents: TruthEvent[],
+): Result<RuleEngineSuccess> {
+  if (!context.session || !context.snapshot) {
+    return rulesError("INVALID_ACTION", "Last words require an existing game.");
+  }
+
+  const speaker = context.snapshot.players.find(
+    (player) => player.playerId === action.speakerId,
+  );
+
+  if (
+    context.snapshot.gamePhase !== "exile_last_words" ||
+    context.snapshot.pendingAction?.type !== "last_words" ||
+    context.snapshot.pendingAction.actorId !== action.speakerId ||
+    !speaker ||
+    speaker.alive
+  ) {
+    return rulesError("ACTION_NOT_ALLOWED", "Last words are not allowed now.");
+  }
+
+  if (!isValidSpeechText(action.text)) {
+    return rulesError("INVALID_ACTION", "Last words text must be 1 to 500 characters.");
+  }
+
+  let nextSeq = context.snapshot.lastEventSeq + 1;
+  const events: TruthEvent[] = [
+    buildEvent({
+      gameId: context.session.gameId,
+      seq: nextSeq,
+      type: "last_words_submitted",
+      phase: "exile_last_words",
+      source: speaker.controller,
+      actorId: action.speakerId,
+      payload: {
+        speakerId: action.speakerId,
+        day: context.snapshot.round.day,
+        text: action.text,
+      },
+      idempotencyKey: action.idempotencyKey,
+      now: context.now,
+      round: context.snapshot.round,
+      visibility: { public: true, visibleTo: [], revealInReview: true },
+    }),
+  ];
+  nextSeq += 1;
+
+  const transition = buildPostVoteTransition({
+    context,
+    idempotencyKey: action.idempotencyKey,
+    nextSeq,
+    players: context.snapshot.players,
+    phase: "exile_last_words",
+    reasonWithoutWin: "last_words_completed",
+    checkedAfterEventId: events[0]!.eventId,
+  });
+  events.push(...transition.events);
+
+  const snapshot: GameSnapshot = {
+    ...transition.snapshot,
+    voteState: context.snapshot.voteState,
+    speechState: context.snapshot.speechState,
+    pendingAction: transition.snapshot.pendingAction,
+  };
+  const session: GameSession = {
+    ...context.session,
+    status: transition.winResult ? "ended" : context.session.status,
+    endedAt: transition.winResult ? context.now : context.session.endedAt,
+    currentEventSeq: snapshot.lastEventSeq,
+    currentSnapshotSeq: snapshot.lastEventSeq,
+  };
+
+  return ok({
+    session,
+    events,
+    snapshot,
+    visibleInformation: buildVisibleInformation(action.speakerId, snapshot, [
+      ...previousEvents,
+      ...events,
+    ]),
+    nextPendingAction: snapshot.pendingAction,
+  });
+}
+
+function resolveVote(params: {
+  action: Extract<GameAction, { type: "submit_vote" }>;
+  context: RuleEngineContext;
+  previousEvents: TruthEvent[];
+  voteEvent: TruthEvent;
+  submittedSnapshot: GameSnapshot;
+}): Result<RuleEngineSuccess> {
+  if (!params.context.session || !params.submittedSnapshot.voteState) {
+    return rulesError("INVALID_ACTION", "Vote resolution requires a session.");
+  }
+
+  const allEvents = [...params.previousEvents, params.voteEvent];
+  const voteEvents = getCurrentVoteSubmissions(
+    allEvents,
+    params.submittedSnapshot,
+  );
+  const resolution = getVoteResolution(
+    voteEvents,
+    params.submittedSnapshot.voteState.candidateIds,
+  );
+  let nextSeq = params.submittedSnapshot.lastEventSeq + 1;
+  const events: TruthEvent[] = [params.voteEvent];
+  const voteResolved = buildEvent({
+    gameId: params.context.session.gameId,
+    seq: nextSeq,
+    type: "vote_resolved",
+    phase: params.submittedSnapshot.gamePhase,
+    source: "rule_engine",
+    payload: {
+      day: params.submittedSnapshot.voteState.day,
+      voteRound: params.submittedSnapshot.voteState.voteRound,
+      tally: resolution.tally,
+      outcome: resolution.outcome,
+      ...(resolution.exiledPlayerId
+        ? { exiledPlayerId: resolution.exiledPlayerId }
+        : {}),
+      ...(resolution.tiedPlayerIds.length > 0
+        ? { tiedPlayerIds: resolution.tiedPlayerIds }
+        : {}),
+    },
+    idempotencyKey: params.action.idempotencyKey,
+    now: params.context.now,
+    round: params.submittedSnapshot.round,
+    visibility: { public: true, visibleTo: [], revealInReview: true },
+  });
+  events.push(voteResolved);
+  nextSeq += 1;
+
+  if (
+    resolution.outcome === "tie" &&
+    params.submittedSnapshot.voteState.voteRound === "first"
+  ) {
+    const phaseChanged = buildEvent({
+      gameId: params.context.session.gameId,
+      seq: nextSeq,
+      type: "phase_changed",
+      phase: "vote",
+      source: "rule_engine",
+      payload: {
+        fromPhase: "vote",
+        toPhase: "tie_speech",
+        reason: "first_vote_tied",
+      },
+      idempotencyKey: params.action.idempotencyKey,
+      now: params.context.now,
+      round: params.submittedSnapshot.round,
+      visibility: { public: true, visibleTo: [], revealInReview: true },
+    });
+    events.push(phaseChanged);
+
+    const speakerOrder = params.submittedSnapshot.players
+      .filter((player) => resolution.tiedPlayerIds.includes(player.playerId))
+      .sort((left, right) => left.seat - right.seat)
+      .map((player) => player.playerId);
+    const snapshot: GameSnapshot = {
+      ...params.submittedSnapshot,
+      lastEventSeq: nextSeq,
+      gamePhase: "tie_speech",
+      voteState: {
+        ...params.submittedSnapshot.voteState,
+        resolved: true,
+      },
+      speechState: {
+        day: params.submittedSnapshot.voteState.day,
+        speechKind: "tie_speech",
+        speakerOrder,
+        currentSpeakerId: speakerOrder[0],
+        completedSpeakerIds: [],
+      },
+      pendingAction: {
+        type: "tie_speech",
+        actorId: speakerOrder[0],
+        legalTargets: [],
+        allowAbstain: false,
+      },
+    };
+    const session = updateSessionSeq(params.context.session, snapshot);
+
+    return ok({
+      session,
+      events,
+      snapshot,
+      visibleInformation: buildVisibleInformation(
+        params.action.voterId,
+        snapshot,
+        [...params.previousEvents, ...events],
+      ),
+      nextPendingAction: snapshot.pendingAction,
+    });
+  }
+
+  if (resolution.outcome === "exile" && resolution.exiledPlayerId) {
+    const exileResult = buildExileResult({
+      context: params.context,
+      snapshot: params.submittedSnapshot,
+      idempotencyKey: params.action.idempotencyKey,
+      exiledPlayerId: resolution.exiledPlayerId,
+      nextSeq,
+      sourceEventId: voteResolved.eventId,
+    });
+    events.push(...exileResult.events);
+
+    const session = updateSessionSeq(params.context.session, exileResult.snapshot);
+
+    return ok({
+      session,
+      events,
+      snapshot: exileResult.snapshot,
+      visibleInformation: buildVisibleInformation(
+        params.action.voterId,
+        exileResult.snapshot,
+        [...params.previousEvents, ...events],
+      ),
+      nextPendingAction: exileResult.snapshot.pendingAction,
+    });
+  }
+
+  const transition = buildPostVoteTransition({
+    context: params.context,
+    idempotencyKey: params.action.idempotencyKey,
+    nextSeq,
+    players: params.submittedSnapshot.players,
+    phase: params.submittedSnapshot.gamePhase,
+    reasonWithoutWin: "no_exile_after_vote",
+    checkedAfterEventId: voteResolved.eventId,
+  });
+  events.push(...transition.events);
+
+  const snapshot: GameSnapshot = {
+    ...transition.snapshot,
+    voteState: {
+      ...params.submittedSnapshot.voteState,
+      resolved: true,
+    },
+    speechState: params.submittedSnapshot.speechState,
+  };
+  const session: GameSession = {
+    ...params.context.session,
+    status: transition.winResult ? "ended" : params.context.session.status,
+    endedAt: transition.winResult ? params.context.now : params.context.session.endedAt,
+    currentEventSeq: snapshot.lastEventSeq,
+    currentSnapshotSeq: snapshot.lastEventSeq,
+  };
+
+  return ok({
+    session,
+    events,
+    snapshot,
+    visibleInformation: buildVisibleInformation(params.action.voterId, snapshot, [
+      ...params.previousEvents,
+      ...events,
+    ]),
+    nextPendingAction: snapshot.pendingAction,
+  });
+}
+
+function buildExileResult(params: {
+  context: RuleEngineContext;
+  snapshot: GameSnapshot;
+  idempotencyKey: string;
+  exiledPlayerId: string;
+  nextSeq: number;
+  sourceEventId: string;
+}): { events: TruthEvent[]; snapshot: GameSnapshot } {
+  if (!params.context.session) {
+    throw new Error("Exile resolution requires a session.");
+  }
+
+  let nextSeq = params.nextSeq;
+  const events: TruthEvent[] = [];
+  const exileEvent = buildEvent({
+    gameId: params.context.session.gameId,
+    seq: nextSeq,
+    type: "exile_resolved",
+    phase: params.snapshot.gamePhase,
+    source: "rule_engine",
+    payload: {
+      playerId: params.exiledPlayerId,
+      sourceEventId: params.sourceEventId,
+    },
+    idempotencyKey: params.idempotencyKey,
+    now: params.context.now,
+    round: params.snapshot.round,
+    visibility: { public: true, visibleTo: [], revealInReview: true },
+  });
+  events.push(exileEvent);
+  nextSeq += 1;
+
+  const deathEvent = buildEvent({
+    gameId: params.context.session.gameId,
+    seq: nextSeq,
+    type: "player_died",
+    phase: params.snapshot.gamePhase,
+    source: "rule_engine",
+    payload: {
+      playerId: params.exiledPlayerId,
+      deathCause: "exile",
+      sourceEventId: exileEvent.eventId,
+      revealRolePublicly: false,
+    },
+    idempotencyKey: params.idempotencyKey,
+    now: params.context.now,
+    round: params.snapshot.round,
+    visibility: { public: true, visibleTo: [], revealInReview: true },
+  });
+  events.push(deathEvent);
+  nextSeq += 1;
+
+  const players = params.snapshot.players.map((player) =>
+    player.playerId === params.exiledPlayerId
+      ? {
+          ...player,
+          alive: false,
+          deathCause: "exile" as const,
+          deathEventId: deathEvent.eventId,
+          isRoleVisiblePublicly: false,
+        }
+      : player,
+  );
+  const phaseChanged = buildEvent({
+    gameId: params.context.session.gameId,
+    seq: nextSeq,
+    type: "phase_changed",
+    phase: params.snapshot.gamePhase,
+    source: "rule_engine",
+    payload: {
+      fromPhase: params.snapshot.gamePhase,
+      toPhase: "exile_last_words",
+      reason: "player_exiled",
+    },
+    idempotencyKey: params.idempotencyKey,
+    now: params.context.now,
+    round: params.snapshot.round,
+    visibility: { public: true, visibleTo: [], revealInReview: true },
+  });
+  events.push(phaseChanged);
+
+  return {
+    events,
+    snapshot: {
+      ...params.snapshot,
+      lastEventSeq: nextSeq,
+      gamePhase: "exile_last_words",
+      players,
+      voteState: params.snapshot.voteState
+        ? { ...params.snapshot.voteState, resolved: true }
+        : params.snapshot.voteState,
+      pendingAction: {
+        type: "last_words",
+        actorId: params.exiledPlayerId,
+        legalTargets: [],
+        allowAbstain: false,
+      },
+      humanParticipationState:
+        players.find((player) => player.isHuman)?.alive === false
+          ? "dead_spectating"
+          : params.snapshot.humanParticipationState,
+      lastResolvedEventId: deathEvent.eventId,
+    },
+  };
+}
+
+function buildPostVoteTransition(params: {
+  context: RuleEngineContext;
+  idempotencyKey: string;
+  nextSeq: number;
+  players: Player[];
+  phase: GamePhase;
+  reasonWithoutWin: string;
+  checkedAfterEventId: string;
+}): {
+  events: TruthEvent[];
+  snapshot: GameSnapshot;
+  winResult: { winner: Player["faction"]; winReason: WinReason } | null;
+} {
+  if (!params.context.session || !params.context.snapshot) {
+    throw new Error("Post-vote transition requires a session and snapshot.");
+  }
+
+  let nextSeq = params.nextSeq;
+  const events: TruthEvent[] = [];
+  const winResult = checkWin(params.players);
+  events.push(
+    buildEvent({
+      gameId: params.context.session.gameId,
+      seq: nextSeq,
+      type: "win_checked",
+      phase: params.phase,
+      source: "rule_engine",
+      payload: {
+        ...(winResult
+          ? {
+              winner: winResult.winner,
+              winReason: winResult.winReason,
+            }
+          : {}),
+        checkedAfterEventId: params.checkedAfterEventId,
+      },
+      idempotencyKey: params.idempotencyKey,
+      now: params.context.now,
+      round: params.context.snapshot.round,
+      visibility: {
+        public: Boolean(winResult),
+        visibleTo: [],
+        revealInReview: true,
+      },
+    }),
+  );
+  nextSeq += 1;
+
+  const toPhase: GamePhase = winResult ? "review" : "night_action";
+  const nextRound = winResult
+    ? params.context.snapshot.round
+    : {
+        night: params.context.snapshot.round.night + 1,
+        day: params.context.snapshot.round.day,
+        voteRound: "none" as const,
+      };
+  events.push(
+    buildEvent({
+      gameId: params.context.session.gameId,
+      seq: nextSeq,
+      type: "phase_changed",
+      phase: params.phase,
+      source: "rule_engine",
+      payload: {
+        fromPhase: params.phase,
+        toPhase,
+        reason: winResult ? "win_condition_met" : params.reasonWithoutWin,
+      },
+      idempotencyKey: params.idempotencyKey,
+      now: params.context.now,
+      round: params.context.snapshot.round,
+      visibility: { public: true, visibleTo: [], revealInReview: true },
+    }),
+  );
+  nextSeq += 1;
+
+  if (winResult) {
+    events.push(
+      buildEvent({
+        gameId: params.context.session.gameId,
+        seq: nextSeq,
+        type: "game_ended",
+        phase: "review",
+        source: "rule_engine",
+        payload: {
+          winner: winResult.winner,
+          winReason: winResult.winReason,
+          endedAt: params.context.now,
+        },
+        idempotencyKey: params.idempotencyKey,
+        now: params.context.now,
+        round: params.context.snapshot.round,
+        visibility: { public: true, visibleTo: [], revealInReview: true },
+      }),
+    );
+    nextSeq += 1;
+  }
+
+  const snapshot: GameSnapshot = {
+    ...params.context.snapshot,
+    lastEventSeq: nextSeq - 1,
+    gamePhase: toPhase,
+    round: nextRound,
+    players: params.players,
+    pendingAction: winResult ? null : buildNightPendingAction(params.players),
+    nightState: winResult
+      ? params.context.snapshot.nightState
+      : {
+          night: nextRound.night,
+          requiredActorIds: params.players
+            .filter(
+              (player) =>
+                player.alive &&
+                (player.role === "werewolf" || player.role === "seer"),
+            )
+            .map((player) => player.playerId),
+          submittedActorIds: [],
+          resolved: false,
+          deathPlayerIds: [],
+        },
+    ...(winResult
+      ? {
+          winner: winResult.winner,
+          winReason: winResult.winReason,
+          lastResolvedEventId: events[events.length - 1]?.eventId,
+        }
+      : {
+          lastResolvedEventId: events[events.length - 1]?.eventId,
+        }),
+  };
+
+  return { events, snapshot, winResult };
+}
+
+function getVoteResolution(
+  voteEvents: TruthEvent[],
+  candidateIds: string[],
+): {
+  outcome: "exile" | "tie" | "no_exile";
+  tally: Record<string, number>;
+  exiledPlayerId?: string;
+  tiedPlayerIds: string[];
+} {
+  const tally = Object.fromEntries(candidateIds.map((playerId) => [playerId, 0]));
+
+  for (const event of voteEvents) {
+    if (
+      event.payload.choiceType === "target" &&
+      typeof event.payload.targetId === "string" &&
+      event.payload.targetId in tally
+    ) {
+      tally[event.payload.targetId] += 1;
+    }
+  }
+
+  const maxVotes = Math.max(0, ...Object.values(tally));
+
+  if (maxVotes === 0) {
+    return { outcome: "no_exile", tally, tiedPlayerIds: [] };
+  }
+
+  const topPlayerIds = Object.entries(tally)
+    .filter(([, count]) => count === maxVotes)
+    .map(([playerId]) => playerId);
+
+  if (topPlayerIds.length === 1) {
+    return {
+      outcome: "exile",
+      tally,
+      exiledPlayerId: topPlayerIds[0],
+      tiedPlayerIds: [],
+    };
+  }
+
+  return { outcome: "tie", tally, tiedPlayerIds: topPlayerIds };
+}
+
+function getCurrentVoteSubmissions(
+  events: TruthEvent[],
+  snapshot: GameSnapshot,
+): TruthEvent[] {
+  const submittedVoterIds = snapshot.voteState?.submittedVoterIds ?? [];
+  const voteRound = snapshot.voteState?.voteRound;
+
+  return submittedVoterIds.flatMap((voterId) => {
+    const event = [...events]
+      .reverse()
+      .find(
+        (candidate) =>
+          candidate.type === "vote_submitted" &&
+          candidate.actorId === voterId &&
+          candidate.payload.voteRound === voteRound,
+      );
+
+    return event ? [event] : [];
+  });
+}
+
+function hasAllVotersSubmitted(snapshot: GameSnapshot): boolean {
+  const voteState = snapshot.voteState;
+
+  if (!voteState) {
+    return false;
+  }
+
+  return voteState.eligibleVoterIds.every((voterId) =>
+    voteState.submittedVoterIds.includes(voterId),
+  );
+}
+
+function buildNextVotePendingAction(
+  snapshot: GameSnapshot,
+  submittedVoterIds: string[],
+): PendingAction | null {
+  const voteState = snapshot.voteState;
+
+  if (!voteState) {
+    return null;
+  }
+
+  const nextVoterId = voteState.eligibleVoterIds.find(
+    (voterId) => !submittedVoterIds.includes(voterId),
+  );
+
+  return buildVotePendingActionForActor(nextVoterId, voteState.candidateIds);
+}
+
+function buildVotePendingActionForActor(
+  actorId: string | undefined,
+  candidateIds: string[],
+): PendingAction | null {
+  if (!actorId) {
+    return null;
+  }
+
+  return {
+    type: "vote",
+    actorId,
+    legalTargets: candidateIds.filter((candidateId) => candidateId !== actorId),
+    allowAbstain: true,
+  };
+}
+
+function buildNightPendingAction(players: Player[]): PendingAction | null {
+  const human = players.find((player) => player.isHuman);
+
+  if (!human?.alive || (human.role !== "werewolf" && human.role !== "seer")) {
+    return null;
+  }
+
+  return {
+    type: "night_action",
+    actorId: human.playerId,
+    legalTargets: players
+      .filter((player) => player.alive && player.playerId !== human.playerId)
+      .map((player) => player.playerId),
+    allowAbstain: false,
+  };
+}
+
+function livingPlayerIds(snapshot: GameSnapshot): string[] {
+  return snapshot.players
+    .filter((player) => player.alive)
+    .map((player) => player.playerId);
 }
 
 function buildNoopResult(

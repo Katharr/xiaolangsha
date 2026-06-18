@@ -189,6 +189,60 @@ function getLegalActions(viewer: Player, snapshot: GameSnapshot): LegalAction[] 
     ];
   }
 
+  if (snapshot.gamePhase === "vote" || snapshot.gamePhase === "tie_vote") {
+    if (
+      snapshot.voteState?.resolved ||
+      !snapshot.voteState?.eligibleVoterIds.includes(viewer.playerId) ||
+      snapshot.voteState.submittedVoterIds.includes(viewer.playerId)
+    ) {
+      return [];
+    }
+
+    return [
+      {
+        actionType: "vote",
+        actorId: viewer.playerId,
+        legalTargets: snapshot.voteState.candidateIds.filter(
+          (candidateId) => candidateId !== viewer.playerId,
+        ),
+        allowAbstain: snapshot.voteState.allowAbstain,
+        required: true,
+      },
+    ];
+  }
+
+  if (snapshot.gamePhase === "tie_speech") {
+    if (snapshot.speechState?.currentSpeakerId !== viewer.playerId) {
+      return [];
+    }
+
+    return [
+      {
+        actionType: "tie_speech",
+        actorId: viewer.playerId,
+        legalTargets: [],
+        allowAbstain: false,
+        required: true,
+      },
+    ];
+  }
+
+  if (snapshot.gamePhase === "exile_last_words") {
+    if (snapshot.pendingAction?.actorId !== viewer.playerId) {
+      return [];
+    }
+
+    return [
+      {
+        actionType: "last_words",
+        actorId: viewer.playerId,
+        legalTargets: [],
+        allowAbstain: false,
+        required: true,
+      },
+    ];
+  }
+
   return [];
 }
 

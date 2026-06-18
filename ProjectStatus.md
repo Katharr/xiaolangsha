@@ -4,7 +4,7 @@
 
 阶段8已完成，当前处于阶段9：主控分派与多子代理协作开发审查。
 
-阶段9状态校准结论：`S8-SLICE-01` 至 `S8-SLICE-05` 已完成 Developer 实现、验证与 Reviewer 审查；下一步进入 `S8-SLICE-06 / P9-S06`：投票、平票、放逐、遗言。
+阶段9状态校准结论：`S8-SLICE-01` 至 `S8-SLICE-06` 已完成 Developer 实现、验证与 Reviewer 审查；下一步进入 `S8-SLICE-07 / P9-S07`：当前局持久化与刷新恢复。
 
 ## 已锁定的关键决策
 
@@ -27,13 +27,14 @@
 - [阶段6测试与验收设计](docs/phase-6-testing-acceptance-design.md)：阶段6交付文档，采用“一局完整流程验收 + 模块验收矩阵”的组合方式，定义 E2E、RULE、STATE、UI、AI、STORE、ISO、REVIEW、HITL 编号化验收用例，并明确技术测试交给 AI，项目负责人只做 MVP 跑通与基础体验确认。
 - [阶段7项目规则生成](docs/phase-7-project-rules-generation.md)：阶段7交付文档，记录门禁审查、`Agent.md`、`Skill.md`、多子代理协作规则、Reviewer 驳回单和 HITL 门禁。
 - [阶段8开发阶段拆分](docs/phase-8-development-breakdown.md)：阶段8交付文档，将第一轮 MVP 骨架拆为 12 个 `S8-SLICE-*`，并定义每个切片的目标、输入、产出、禁止范围、验收编号、负路径、Developer 任务单和 Reviewer 审查单模板。
+- [阶段9新对话交接记录](docs/phase-9-handoff.md)：记录 P9-S06 完成摘要、验证证据、Reviewer 结论和 P9-S07 接手入口。
 - [Agent 工作规则](Agent.md)：后续所有 Agent 的阶段推进、回溯、Developer/Reviewer 分工、驳回单、通过单、HITL 和红线规则。
 - [项目协作 Skill](Skill.md)：后续 AI Agent 的启动读取顺序、文档读取矩阵、归档读取规则、架构边界、AI 边界、前端边界和验收编号使用规则。
 - 历史归档：`docs/archive/phase-1-requirements-definition-full-history.md` 与 `docs/archive/phase-2-business-ux-flow-full-history.md` 仅用于人工追溯。后续 AI Agent 默认不得读取 `docs/archive/`，除非项目负责人明确要求追溯历史、查看归档、查看调研来源或查看讨论过程。
 
 ## 当前待解决问题
 
-1. 下一步任务为 `S8-SLICE-06 / P9-S06`：实现投票、平票、放逐、遗言；必须继续保持死亡身份局中不公开、消息流不成为事实源，并避免提前进入存储、AI 真实调用或复盘范围。
-2. `P9-S06` 开始前需要主控先锁定微任务边界：投票合法性、首轮结算与平票、二次投票、放逐遗言与胜负出口，至少分两次 Reviewer 审查。
+1. `S8-SLICE-06 / P9-S06` 已完成：规则层支持投票、弃票、禁自投、首轮平票拉票、二次投票、放逐、遗言和胜负出口；覆盖 `RULE-003` 至 `RULE-008`、`STATE-001`、`ISO-004`，验证命令 `npm.cmd test` 与 `npm.cmd run build` 均通过。
+2. 下一步任务为 `S8-SLICE-07 / P9-S07`：实现当前局持久化与刷新恢复；必须继续保持 `rules` 不依赖存储、消息流不成为事实源，并覆盖事件追加、快照保存/加载、事件重放和恢复失败清空入口。
 3. 阶段9后续切片必须继续提交切片编号、验收编号、验证证据、已知限制和 Reviewer 结论；缺少证据、破坏 `ISO-001`/`ISO-002` 或违反模块边界时必须驳回。
 4. `S8-SLICE-12` 通过 Reviewer Agent 后，进入阶段10并触发项目负责人执行 `HITL-001`；阶段9普通切片通过后暂不触发 HITL。
